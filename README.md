@@ -19,12 +19,17 @@ Ajudante para as Estradas de Avalon do Albion Online. Passe o mouse sobre o nome
 
 O app nunca envia teclas nem cliques para o jogo. Tudo o que acontece no Albion é feito por você.
 
-## Como usar
+## Como instalar
 
-1. Baixe o zip da versão mais nova em [Releases](../../releases) e extraia.
-2. Dê dois cliques em **Avalon Hover.exe**.
+1. Baixe o **Avalon Hover Setup.exe** na página de [Releases](../../releases/latest).
+2. Abra o instalador e clique em Avançar até o fim. Ele baixa sozinho o Python portátil e as bibliotecas, então leva alguns minutos.
+3. No final, marque **Abrir o Avalon Hover**.
 
-Não precisa instalar o Python: ele já vem dentro do pacote. Na primeira vez, o app baixa a lista de Avalons do albionroads, o que pode levar um minuto.
+Não precisa instalar o Python. Na primeira vez, o app também baixa a lista de Avalons do albionroads.
+
+Se o Windows mostrar **"O Windows protegeu o computador"**, clique em **Mais informações** e depois em **Executar assim mesmo**. O aviso aparece porque o instalador não tem uma assinatura digital paga.
+
+Para desinstalar, use **Configurações > Aplicativos > Avalon Hover**.
 
 ## O que o suporte do Albion Online disse
 
