@@ -15,6 +15,7 @@ Ajudante para as Estradas de Avalon do Albion Online. Passe o mouse sobre o nome
 - **Meu guia:** com o mapa aberto (`N`), `Ctrl+Alt+S` salva o print de uma Avalon que não está no albionroads. O app conta os baús e os recursos sozinho e pede para você confirmar.
 - **Painel e bandeja:** o app roda em segundo plano, com um ícone de portal perto do relógio. O painel permite pausar, atualizar a lista de Avalons e trocar os atalhos.
 - **Português e inglês:** o idioma segue o do Windows e pode ser trocado no painel.
+- **Sugestões e erros:** um botão no painel mostra como falar com o autor, pelo Discord (`batatada`) ou pelas Issues do GitHub.
 
 O app nunca envia teclas nem cliques para o jogo. Tudo o que acontece no Albion é feito por você.
 

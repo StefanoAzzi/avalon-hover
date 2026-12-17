@@ -1,5 +1,6 @@
 import ctypes
 import json
+import logging
 import os
 import re
 import subprocess
@@ -16,12 +17,19 @@ from pathlib import Path
 FOLDER = Path(__file__).resolve().parent
 LOG_FILE = FOLDER / "avalon_hover.log"
 if sys.stdout is None or sys.stderr is None:
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+        LOG_FILE.unlink()
     log_stream = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
     sys.stdout = log_stream
     sys.stderr = log_stream
 
 import i18n
 from i18n import t
+
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StefanoAzzi.AvalonHover")
+except Exception:
+    pass
 
 i18n.load(FOLDER / "config.json")
 
@@ -40,7 +48,7 @@ def first_install():
     root = tk.Tk()
     root.title("Avalon Hover")
     try:
-        root.iconbitmap(str(FOLDER / "portal.ico"))
+        root.iconbitmap(default=str(FOLDER / "portal.ico"))
     except tk.TclError:
         pass
     root.configure(bg="#14171d", padx=24, pady=20)
@@ -104,6 +112,9 @@ except ImportError as missing:
     sys.exit(1)
 
 APP_NAME = "Avalon Hover"
+APP_VERSION = "1.0.0"
+REPO_URL = "https://github.com/StefanoAzzi/avalon-hover"
+DISCORD_USER = "batatada"
 ICON_PNG = FOLDER / "portal.png"
 ICON_ICO = FOLDER / "portal.ico"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -404,6 +415,7 @@ class Scanner(threading.Thread):
         self.on_lost = on_lost
         self.popup_rect = popup_rect
         self.ocr = RapidOCR()
+        logging.getLogger("RapidOCR").setLevel(logging.ERROR)
         self.ocr_lock = threading.Lock()
         self.paused = False
         self.last_pos = None
@@ -506,7 +518,7 @@ class Scanner(threading.Thread):
         return cv2.normalize(bar, None, 0, 255, cv2.NORM_MINMAX)
 
     def grab(self, left, top, width, height, mask=True):
-        with mss.mss() as sct:
+        with getattr(mss, "MSS", mss.mss)() as sct:
             region = {"left": left, "top": top, "width": width, "height": height}
             img = np.array(sct.grab(region))[:, :, :3].copy()
         rect = self.popup_rect() if mask else None
@@ -729,6 +741,31 @@ class Popup:
         self.win.withdraw()
 
 
+HOVER_COLORS = {"#2c3340": "#3a4352", "#3a4352": "#4a5466", "#2f7d3a": "#3a9a48", "#5a2a2a": "#7a3434"}
+
+
+def set_bg(widget, color):
+    widget.normal_bg = color
+    widget.configure(bg=HOVER_COLORS.get(color, color) if getattr(widget, "hovered", False) else color)
+
+
+def add_hover(widget):
+    widget.normal_bg = widget.cget("bg")
+    widget.hovered = False
+
+    def enter(event):
+        widget.hovered = True
+        widget.configure(bg=HOVER_COLORS.get(widget.normal_bg, widget.normal_bg))
+
+    def leave(event):
+        widget.hovered = False
+        widget.configure(bg=widget.normal_bg)
+
+    widget.bind("<Enter>", enter, add="+")
+    widget.bind("<Leave>", leave, add="+")
+    return widget
+
+
 class Panel:
     BG = "#14171d"
     CARD = "#1d2129"
@@ -762,7 +799,8 @@ class Panel:
         self.status = tk.Label(titles, bg=self.BG, font=("Segoe UI", 10))
         self.status.pack(anchor="w")
         self.toggle = tk.Button(self.win, command=self.app.toggle_pause, font=("Segoe UI", 11, "bold"),
-                                relief="flat", bd=0, pady=8, cursor="hand2")
+                                relief="flat", bd=0, pady=8, cursor="hand2", bg="#3a4352")
+        add_hover(self.toggle)
         self.toggle.pack(fill="x", pady=(14, 10))
 
         maps = self.card(t("card_maps"))
@@ -791,15 +829,12 @@ class Panel:
         tk.Label(language_row, text=t("language"), bg=self.CARD, fg=self.FG, font=("Segoe UI", 10)).pack(side="left")
         names = list(i18n.LANGUAGES.values())
         self.language_var = tk.StringVar(value=i18n.LANGUAGES[i18n.current])
-        language_menu = tk.OptionMenu(language_row, self.language_var, *names, command=self.change_language)
-        language_menu.configure(bg="#2c3340", fg=self.FG, activebackground="#3a4352", activeforeground=self.FG,
-                                relief="flat", bd=0, highlightthickness=0, width=10, font=("Segoe UI", 9))
-        language_menu["menu"].configure(bg="#2c3340", fg=self.FG)
-        language_menu.pack(side="right")
+        self.dropdown(language_row, self.language_var, names, 12, command=self.change_language).pack(side="right")
         row = tk.Frame(options, bg=self.CARD)
         row.pack(fill="x", pady=(6, 0))
         self.button(row, t("open_guide"), self.app.open_guide).pack(side="left")
         self.button(row, t("desktop_shortcut"), self.app.desktop_shortcut).pack(side="left", padx=(6, 0))
+        self.button(options, t("feedback"), self.app.open_feedback).pack(fill="x", pady=(8, 0))
 
         footer = tk.Frame(self.win, bg=self.BG)
         footer.pack(fill="x", pady=(12, 0))
@@ -815,9 +850,29 @@ class Panel:
         return frame
 
     def button(self, parent, text, command, danger=False):
-        return tk.Button(parent, text=text, command=command, bg="#5a2a2a" if danger else "#2c3340", fg=self.FG,
-                         activebackground="#3a4352", activeforeground=self.FG, relief="flat", bd=0,
-                         padx=12, pady=4, font=("Segoe UI", 9, "bold"), cursor="hand2")
+        return add_hover(tk.Button(parent, text=text, command=command, bg="#5a2a2a" if danger else "#2c3340",
+                                   fg=self.FG, activebackground="#7a3434" if danger else "#4a5466",
+                                   activeforeground=self.FG, relief="flat", bd=0,
+                                   padx=12, pady=4, font=("Segoe UI", 9, "bold"), cursor="hand2"))
+
+    def dropdown(self, parent, var, values, width, command=None):
+        shown = tk.StringVar(value=var.get())
+        button = tk.Menubutton(parent, textvariable=shown, bg="#2c3340", fg=self.FG, activebackground="#3a4352",
+                               activeforeground=self.FG, relief="flat", bd=0, highlightthickness=0, width=width,
+                               font=("Segoe UI", 9), cursor="hand2", direction="below", pady=3)
+        menu = tk.Menu(button, tearoff=0, bg="#2c3340", fg=self.FG, activebackground="#3a4352",
+                       activeforeground=self.FG, bd=0)
+
+        def choose(value):
+            var.set(value)
+            shown.set(value)
+            if command:
+                command(value)
+
+        for value in values:
+            menu.add_command(label=value, command=lambda value=value: choose(value))
+        button.configure(menu=menu)
+        return button
 
     def hotkey_row(self, parent, label, hotkey):
         row = tk.Frame(parent, bg=self.CARD)
@@ -825,12 +880,8 @@ class Panel:
         tk.Label(row, text=label, bg=self.CARD, fg=self.FG, font=("Segoe UI", 10)).pack(side="left")
         key_var = tk.StringVar(value=hotkey["key"])
         mods_var = tk.StringVar(value=hotkey["mods"])
-        for var, values, width in ((key_var, KEY_OPTIONS, 4), (mods_var, list(MODIFIER_OPTIONS), 9)):
-            menu = tk.OptionMenu(row, var, *values)
-            menu.configure(bg="#2c3340", fg=self.FG, activebackground="#3a4352", activeforeground=self.FG,
-                           relief="flat", bd=0, highlightthickness=0, width=width, font=("Segoe UI", 9))
-            menu["menu"].configure(bg="#2c3340", fg=self.FG)
-            menu.pack(side="right", padx=(4, 0))
+        for var, values, width in ((key_var, KEY_OPTIONS, 5), (mods_var, list(MODIFIER_OPTIONS), 10)):
+            self.dropdown(row, var, values, width).pack(side="right", padx=(4, 0))
         return mods_var, key_var
 
     def change_language(self, name):
@@ -847,9 +898,9 @@ class Panel:
         paused = self.app.scanner.paused
         self.status.configure(text=t("status_paused") if paused else t("status_active"),
                               fg="#ff9f43" if paused else "#5fd35f")
-        self.toggle.configure(text=t("activate") if paused else t("pause"),
-                              bg="#2f7d3a" if paused else "#3a4352", fg=self.FG,
+        self.toggle.configure(text=t("activate") if paused else t("pause"), fg=self.FG,
                               activebackground="#3a9a48" if paused else "#4a5466", activeforeground=self.FG)
+        set_bg(self.toggle, "#2f7d3a" if paused else "#3a4352")
         self.count.configure(text=t("avalon_count", n=self.app.avalon_count))
         self.autostart.set(autostart_enabled())
 
@@ -861,10 +912,13 @@ class Panel:
 
     def show(self):
         self.refresh()
-        self.win.deiconify()
         self.win.update_idletasks()
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
-        self.win.geometry(f"+{(self.win.winfo_screenwidth() - w) // 2}+{(self.win.winfo_screenheight() - h) // 2}")
+        geometry = f"{w}x{h}+{(self.win.winfo_screenwidth() - w) // 2}+{(self.win.winfo_screenheight() - h) // 2}"
+        self.win.geometry(geometry)
+        self.win.deiconify()
+        self.win.update_idletasks()
+        self.win.geometry(geometry)
         self.win.lift()
         self.win.attributes("-topmost", True)
         self.win.after(300, lambda: self.win.attributes("-topmost", False))
@@ -881,6 +935,10 @@ class App:
             entries.setdefault(key, guide_entry(item))
         self.root = tk.Tk()
         self.root.withdraw()
+        try:
+            self.root.iconbitmap(default=str(ICON_ICO))
+        except tk.TclError:
+            pass
         self.popup = Popup(self.root, self.favorites, self.guide)
         self.toast = Toast(self.root)
         self.scanner = Scanner(
@@ -895,6 +953,8 @@ class App:
         self.popup.config = self.config
         self.hotkeys = None
         self.panel = None
+        self.show_requested = threading.Event()
+        self.feedback_requested = threading.Event()
         self.avalon_count = sum(1 for entry in entries.values() if entry["kind"] == "avalon")
         print(f"{datetime.now():%Y-%m-%d %H:%M} iniciado: {len(entries)} mapas, {len(self.favorites)} favoritos, {len(self.guide)} no guia.")
 
@@ -1078,6 +1138,53 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def open_feedback(self):
+        if getattr(self, "feedback_win", None) is not None and self.feedback_win.winfo_exists():
+            self.feedback_win.deiconify()
+            self.feedback_win.lift()
+            self.feedback_win.focus_force()
+            return
+        bg, card, fg, muted = Panel.BG, Panel.CARD, Panel.FG, Panel.MUTED
+        win = tk.Toplevel(self.root)
+        self.feedback_win = win
+        win.title(t("feedback_window"))
+        win.configure(bg=bg, padx=18, pady=16)
+        win.resizable(False, False)
+        tk.Label(win, text=t("feedback_window"), bg=bg, fg=fg, font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        tk.Label(win, text=t("feedback_intro"), bg=bg, fg=muted, font=("Segoe UI", 10),
+                 wraplength=340, justify="left").pack(anchor="w", pady=(2, 10))
+
+        def channel(title, hint, value, button_text, command):
+            frame = tk.Frame(win, bg=card, padx=12, pady=10)
+            frame.pack(fill="x", pady=(0, 8))
+            text = tk.Frame(frame, bg=card)
+            text.pack(side="left", fill="x", expand=True)
+            tk.Label(text, text=title, bg=card, fg=fg, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+            tk.Label(text, text=value, bg=card, fg="#7ad3ff", font=("Segoe UI", 10)).pack(anchor="w")
+            tk.Label(text, text=hint, bg=card, fg=muted, font=("Segoe UI", 9)).pack(anchor="w")
+            add_hover(tk.Button(frame, text=button_text, command=command, bg="#2c3340", fg=fg,
+                                activebackground="#4a5466", activeforeground=fg, relief="flat", bd=0, padx=12,
+                                pady=4, font=("Segoe UI", 9, "bold"), cursor="hand2")).pack(side="right")
+
+        def copy_discord():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(DISCORD_USER)
+            self.notify(t("feedback_copied", user=DISCORD_USER))
+
+        channel(t("feedback_discord"), t("feedback_discord_hint"), DISCORD_USER, t("feedback_copy"), copy_discord)
+        channel(t("feedback_github"), t("feedback_github_hint"), REPO_URL.replace("https://", ""),
+                t("feedback_open"), self.send_feedback)
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        win.geometry(f"{w}x{h}+{(win.winfo_screenwidth() - w) // 2}+{(win.winfo_screenheight() - h) // 2}")
+        win.lift()
+        win.focus_force()
+
+    def send_feedback(self, icon=None, item=None):
+        from urllib.parse import urlencode
+        query = urlencode({"title": t("feedback_title"), "body": t("feedback_body", version=APP_VERSION)})
+        os.startfile(f"{REPO_URL}/issues/new?{query}")
+
     def toggle_autostart(self, icon=None, item=None):
         enabled = not autostart_enabled()
         set_autostart(enabled)
@@ -1095,7 +1202,7 @@ class App:
 
     def build_tray(self):
         menu = pystray.Menu(
-            pystray.MenuItem(lambda item: t("tray_open_panel"), lambda icon, item: self.root.after(0, self.show_panel), default=True),
+            pystray.MenuItem(lambda item: t("tray_open_panel"), lambda icon, item: self.show_requested.set(), default=True),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda item: t("tray_paused"), self.toggle_pause, checked=lambda item: self.scanner.paused),
             pystray.MenuItem(lambda item: t("open_guide"), self.open_guide),
@@ -1103,6 +1210,7 @@ class App:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda item: t("autostart"), self.toggle_autostart, checked=lambda item: autostart_enabled()),
             pystray.MenuItem(lambda item: t("tray_shortcut"), self.desktop_shortcut),
+            pystray.MenuItem(lambda item: t("feedback"), lambda icon, item: self.feedback_requested.set()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda item: t("quit"), self.quit),
         )
@@ -1136,6 +1244,8 @@ class App:
         if self.tray:
             self.tray.update_menu()
         self.popup.hide()
+        if getattr(self, "feedback_win", None) is not None and self.feedback_win.winfo_exists():
+            self.feedback_win.destroy()
         if self.panel is not None and self.panel.win.winfo_exists():
             warned = self.panel.warned
             self.panel.win.destroy()
@@ -1157,7 +1267,9 @@ class App:
         self.scanner.start()
         self.start_hotkeys()
         self.build_tray()
-        threading.Thread(target=wait_show_requests, args=(lambda: self.root.after(0, self.show_panel),), daemon=True).start()
+        threading.Thread(target=wait_show_requests, args=(self.show_requested.set,), daemon=True).start()
+        self.panel = Panel(self)
+        self.panel.win.withdraw()
         if not MAPS_FILE.exists():
             self.root.after(1500, self.notify, t("first_maps"))
             self.root.after(2000, self.update_maps)
@@ -1167,6 +1279,12 @@ class App:
             self.root.after(500, self.notify, t("running"))
 
         def keep_alive():
+            if self.show_requested.is_set():
+                self.show_requested.clear()
+                self.show_panel()
+            if self.feedback_requested.is_set():
+                self.feedback_requested.clear()
+                self.open_feedback()
             self.root.after(300, keep_alive)
 
         keep_alive()
