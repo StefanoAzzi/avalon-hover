@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+runtime/
+meu_guia/
+favoritos.txt
+config.json
+avalon_hover.log
+maps.json
+*.tar.gz
+*.zip

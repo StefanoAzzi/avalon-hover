@@ -1,0 +1,8 @@
+mss
+numpy
+rapidfuzz
+rapidocr
+onnxruntime
+playwright
+pystray
+pillow
