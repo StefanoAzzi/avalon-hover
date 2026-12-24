@@ -1117,14 +1117,13 @@ class MapView:
             self.canvas.move("all", event.x - self.dragging[0], event.y - self.dragging[1])
             self.dragging = (event.x, event.y)
 
-    def layout(self, names, pairs, here):
+    def layout(self, names, pairs, here, k):
         count = len(names)
         index = {name: i for i, name in enumerate(names)}
         pos = [[math.cos(2 * math.pi * i / count) * 200, math.sin(2 * math.pi * i / count) * 140] for i in range(count)]
         if here in index:
             pos[index[here]] = [0.0, 0.0]
-        k = 160.0
-        heat = 60.0
+        heat = k / 2
         for _ in range(260):
             move = [[0.0, 0.0] for _ in range(count)]
             for i in range(count):
@@ -1159,8 +1158,8 @@ class MapView:
         ys = [p[1] for p in pos]
         span_x = max(max(xs) - min(xs), 1.0)
         span_y = max(max(ys) - min(ys), 1.0)
-        scale_x = min((self.W - 2 * self.MARGIN - 60) / span_x, 3.0)
-        scale_y = min((self.H - 2 * self.MARGIN) / span_y, 3.0)
+        scale_x = max(min((self.W - 2 * self.MARGIN - 60) / span_x, 3.0), 0.3)
+        scale_y = max(min((self.H - 2 * self.MARGIN) / span_y, 3.0), 0.3)
         mid_x = (max(xs) + min(xs)) / 2
         mid_y = (max(ys) + min(ys)) / 2
         return {name: (self.W / 2 + (pos[i][0] - mid_x) * scale_x, self.H / 2 + (pos[i][1] - mid_y) * scale_y)
@@ -1180,6 +1179,9 @@ class MapView:
             return "#7ad3ff", "Portal"
         tier = data.get("tier") or 0
         return "#d04848", f"Black T{tier}" if tier > 1 else "Black"
+
+    def duration(self, minutes):
+        return f"{minutes // 60}h{minutes % 60:02d}" if minutes >= 60 else f"{minutes} min"
 
     def edge_color(self, minutes):
         if minutes < 60:
@@ -1208,7 +1210,10 @@ class MapView:
                 best = (hits, x, y, rect)
             if hits == 0:
                 break
-        _, x, y, rect = best
+        hits, x, y, rect = best
+        if hits:
+            self.canvas.delete(label, box)
+            return
         self.canvas.move(label, x, y)
         self.canvas.move(box, x, y)
         taken.append(rect)
@@ -1223,7 +1228,10 @@ class MapView:
         names = sorted({name for a, b, _ in edges for name in (a, b)})
         if here:
             here = next((name for name in names if normalize(name) == normalize(here)), here)
-        positions = self.layout(names, [(a, b) for a, b, _ in edges], here)
+        probe = self.canvas.create_text(0, 0, text=max(names, key=len), font=("Segoe UI", 10, "bold"))
+        x0, y0, x1, y1 = self.canvas.bbox(probe)
+        self.canvas.delete(probe)
+        positions = self.layout(names, [(a, b) for a, b, _ in edges], here, max(120.0, (x1 - x0) * 0.9))
         taken = []
         self.nodes = {}
         for name in names:
@@ -1246,27 +1254,81 @@ class MapView:
             back = self.canvas.create_rectangle(x0 - 4, y0 - 1, x1 + 4, y1 + 1, fill=self.BG, outline="",
                                                 tags=("node", tag))
             self.canvas.tag_lower(back, texts[0])
-            taken.append((x0 - 4, y0 - 1, x1 + 4, y1 + 1))
-            taken.append((x - 18, y - 18, x + 18, y + 18))
             self.canvas.tag_bind(tag, "<Enter>", lambda event, name=name: self.focus(name, entries))
             self.canvas.tag_bind(tag, "<Leave>", lambda event: self.focus(None))
             self.nodes[name] = tag
+        positions = self.separate(positions)
+        self.frame_view(positions, here)
+        for name, tag in self.nodes.items():
+            taken.append(self.canvas.bbox(tag))
         self.edges = []
+        self.links = {}
         for a, b, minutes in edges:
+            self.links.setdefault(a, []).append((b, minutes))
+            self.links.setdefault(b, []).append((a, minutes))
             (x1, y1), (x2, y2) = positions[a], positions[b]
             color = self.edge_color(minutes)
             tag = f"edge{len(self.edges)}"
             self.canvas.create_line(x1, y1, x2, y2, fill=color, width=3, tags=("edge", "line", tag))
-            text = f"{minutes // 60}h{minutes % 60:02d}" if minutes >= 60 else f"{minutes} min"
+            text = self.duration(minutes)
             self.pill((x1, y1), (x2, y2), text, color, ("edge", tag), taken)
             self.edges.append((a, b, tag))
         self.canvas.tag_lower("line")
+
+    def separate(self, positions):
+        gap = 24
+        names = list(self.nodes)
+        positions = dict(positions)
+        for _ in range(300):
+            boxes = {name: self.canvas.bbox(self.nodes[name]) for name in names}
+            moved = False
+            for i, a in enumerate(names):
+                for b in names[i + 1:]:
+                    ax0, ay0, ax1, ay1 = boxes[a]
+                    bx0, by0, bx1, by1 = boxes[b]
+                    over_x = min(ax1, bx1) - max(ax0, bx0) + gap
+                    over_y = min(ay1, by1) - max(ay0, by0) + gap
+                    if over_x <= 0 or over_y <= 0:
+                        continue
+                    (pax, pay), (pbx, pby) = positions[a], positions[b]
+                    if over_x < over_y:
+                        step = over_x / 2 * (1 if pax >= pbx else -1)
+                        shift = (step, 0)
+                    else:
+                        step = over_y / 2 * (1 if pay >= pby else -1)
+                        shift = (0, step)
+                    for name, sign in ((a, 1), (b, -1)):
+                        dx, dy = shift[0] * sign, shift[1] * sign
+                        self.canvas.move(self.nodes[name], dx, dy)
+                        x, y = positions[name]
+                        positions[name] = (x + dx, y + dy)
+                    boxes[a] = self.canvas.bbox(self.nodes[a])
+                    boxes[b] = self.canvas.bbox(self.nodes[b])
+                    moved = True
+            if not moved:
+                break
+        return positions
+
+    def frame_view(self, positions, here):
+        x0, y0, x1, y1 = self.canvas.bbox("node")
+        if x1 - x0 <= self.W - 20 and y1 - y0 <= self.H - 20:
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        elif here in positions:
+            cx, cy = positions[here]
+        else:
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        dx, dy = self.W / 2 - cx, self.H / 2 - cy
+        self.canvas.move("node", dx, dy)
+        for name, (x, y) in positions.items():
+            positions[name] = (x + dx, y + dy)
 
     def info(self, name, entries):
         self.canvas.delete("info")
         data = entries.get(normalize(name))
         theme = NORMAL_THEME
         rows = Popup.info_rows(None, data, theme, False) if data else [(t("no_data"), theme["muted"], "")]
+        rows = rows + [(f"→ {other}", self.edge_color(minutes), self.duration(minutes))
+                       for other, minutes in sorted(self.links.get(name, []), key=lambda item: item[1])]
         color, badge = self.style(name, entries)
         x0, y0, x1, y1 = self.canvas.bbox(self.nodes[name])
         left = x1 + 14
