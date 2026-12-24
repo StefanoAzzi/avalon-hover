@@ -44,6 +44,19 @@ def missing_modules():
     return [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
 
 
+def version_tuple(text):
+    return tuple(int(part) for part in re.findall(r"\d+", text)[:3])
+
+
+def latest_release():
+    import urllib.request
+    req = urllib.request.Request(RELEASES_API, headers={"Accept": "application/vnd.github+json",
+                                                        "User-Agent": "AvalonHover"})
+    with urllib.request.urlopen(req, timeout=15) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    return data["tag_name"], data["html_url"]
+
+
 def first_install():
     from tkinter import ttk
 
@@ -115,7 +128,8 @@ except ImportError as missing:
     sys.exit(1)
 
 APP_NAME = "Avalon Hover"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
+RELEASES_API = "https://api.github.com/repos/StefanoAzzi/avalon-hover/releases/latest"
 REPO_URL = "https://github.com/StefanoAzzi/avalon-hover"
 DISCORD_USER = "batatada"
 ICON_PNG = FOLDER / "portal.png"
@@ -1803,6 +1817,41 @@ class App:
         win.lift()
         win.focus_force()
 
+    def check_update(self):
+        try:
+            tag, url = latest_release()
+        except Exception as exc:
+            print("update check failed:", exc)
+            return
+        if version_tuple(tag) > version_tuple(APP_VERSION):
+            self.root.after(0, self.show_update, tag.lstrip("vV"), url)
+
+    def show_update(self, version, url):
+        bg, fg, muted = Panel.BG, Panel.FG, Panel.MUTED
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME)
+        win.configure(bg=bg, padx=18, pady=16)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=t("update_title"), bg=bg, fg=fg, font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        tk.Label(win, text=t("update_text", new=version, current=APP_VERSION), bg=bg, fg=muted,
+                 font=("Segoe UI", 10), wraplength=340, justify="left").pack(anchor="w", pady=(4, 12))
+        row = tk.Frame(win, bg=bg)
+        row.pack(fill="x")
+
+        def download():
+            os.startfile(url)
+            win.destroy()
+
+        for text, command, color in ((t("update_download"), download, "#3b6fd8"), (t("update_later"), win.destroy, "#2c3340")):
+            add_hover(tk.Button(row, text=text, command=command, bg=color, fg=fg, activebackground="#4a5466",
+                                activeforeground=fg, relief="flat", bd=0, padx=14, pady=6,
+                                font=("Segoe UI", 10, "bold"), cursor="hand2")).pack(side="left", padx=(0, 8))
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        win.geometry(f"{w}x{h}+{(win.winfo_screenwidth() - w) // 2}+{(win.winfo_screenheight() - h) // 2}")
+        win.lift()
+
     def send_feedback(self, icon=None, item=None):
         from urllib.parse import urlencode
         query = urlencode({"title": t("feedback_title"), "body": t("feedback_body", version=APP_VERSION)})
@@ -1891,6 +1940,7 @@ class App:
         self.scanner.start()
         self.start_hotkeys()
         KeyWatcher(lambda: self.root.after(0, self.toggle_map)).start()
+        threading.Thread(target=self.check_update, daemon=True).start()
         self.build_tray()
         threading.Thread(target=wait_show_requests, args=(self.show_requested.set,), daemon=True).start()
         self.panel = Panel(self)

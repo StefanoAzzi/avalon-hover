@@ -3,7 +3,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !define APP "Avalon Hover"
-!define VERSION "1.0.0"
+!define VERSION "1.1.0"
 !define PUBLISHER "StefanoAzzi"
 !define EXE "Avalon Hover.exe"
 !define PY_URL "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-x86_64-pc-windows-msvc-install_only.tar.gz"
