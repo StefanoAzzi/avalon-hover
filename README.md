@@ -15,9 +15,15 @@ Ajudante para as Estradas de Avalon do Albion Online. Passe o mouse sobre o nome
 - **Meu guia:** com o mapa aberto (`N`), `Ctrl+Alt+S` salva o print de uma Avalon que não está no albionroads. O app conta os baús e os recursos sozinho e pede para você confirmar.
 - **Painel e bandeja:** o app roda em segundo plano, com um ícone de portal perto do relógio. O painel permite pausar, atualizar a lista de Avalons e trocar os atalhos.
 - **Português e inglês:** o idioma segue o do Windows e pode ser trocado no painel.
+- **Mapa online do grupo (opcional):** entre com o Discord, crie um grupo e mande o código para os amigos. Você aprova ou recusa cada pedido de entrada. Com o salvamento ligado, ao passar o mouse num portal de Estrada o app salva a conexão entre o mapa em que você está e o destino, com o tempo até fechar. A tecla `,` abre o mapa do grupo por cima do jogo.
 - **Sugestões e erros:** um botão no painel mostra como falar com o autor, pelo Discord (`batatada`) ou pelas Issues do GitHub.
 
 O app nunca envia teclas nem cliques para o jogo. Tudo o que acontece no Albion é feito por você.
+
+> [!CAUTION]
+> **PT:** O salvamento automático do mapa online vem **desligado**. Em 2022, a equipe do Albion Online disse que ferramentas que pegam automaticamente nomes de zonas ou conexões das Estradas não são permitidas, e que anotar à mão é permitido. Ligar essa opção pode levar a aviso, expulsão ou banimento. Use só se aceitar esse risco.
+>
+> **EN:** Automatic saving for the online map is **off by default**. In 2022, Albion Online staff said that tools which automatically get zone names or Roads connections are not allowed, while taking notes by hand is allowed. Turning this option on may lead to a warning, kick or ban. Only use it if you accept that risk.
 
 ## Como instalar
 

@@ -1,5 +1,6 @@
 import ctypes
 import json
+import math
 import logging
 import os
 import re
@@ -8,6 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import simpledialog
 import winreg
 from collections import Counter
 from ctypes import wintypes
@@ -101,6 +103,7 @@ try:
     from rapidocr import RapidOCR
 
     import detector
+    import online
 except ImportError as missing:
     print(f"Biblioteca faltando: {missing}")
     ctypes.windll.user32.MessageBoxW(
@@ -125,14 +128,16 @@ FAVORITES_FILE = FOLDER / "favoritos.txt"
 GUIDE_DIR = FOLDER / "meu_guia"
 GUIDE_FILE = GUIDE_DIR / "guia.json"
 
-CAPTURE_W = 520
-CAPTURE_H = 220
+CAPTURE_W = 840
+CAPTURE_H = 200
+CAPTURE_BELOW = 12
 SCAN_INTERVAL = 0.35
 STILL_TIME = 0.25
 MIN_SCORE = 85
 AMBIGUITY_MARGIN = 4
 HIDE_DISTANCE = 160
 WINDOW_TITLE = "Albion Online"
+GAME_EXE = "albion"
 CONFIG_FILE = FOLDER / "config.json"
 MODIFIER_OPTIONS = {"Ctrl+Alt": 0x0003, "Ctrl+Shift": 0x0006, "Alt+Shift": 0x0005, "Ctrl": 0x0002, "Alt": 0x0001}
 KEY_OPTIONS = [chr(c) for c in range(ord("A"), ord("Z") + 1)] + [f"F{n}" for n in range(1, 13)]
@@ -167,6 +172,13 @@ FAVORITE_THEME = {"bg": "#f2c230", "fg": "#1a1405", "muted": "#4a3b10", "border"
 
 ROMAN_TIERS = {"iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8}
 OCR_FIXES = str.maketrans({"0": "o", "1": "l", "5": "s", "|": "l", "!": "l"})
+BAR_NAME = re.compile(r"^[A-Z][A-Za-z'\- ]{3,}$")
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
+VK_COMMA = 0xBC
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_SHIFT = 0x10
 AVALON_PATTERN = re.compile(r"^[A-Z][a-z]{2,}(-[A-Z][a-z]{1,})?-[A-Z][a-z]{3,}$")
 
 user32 = ctypes.windll.user32
@@ -323,10 +335,69 @@ def wait_show_requests(callback):
             callback()
 
 
+def bar_name(lines):
+    names = [text.strip() for text, _ in lines if BAR_NAME.match(text.strip())]
+    return max(names, key=len) if names else None
+
+
+def key_down(code):
+    return bool(user32.GetAsyncKeyState(code) & 0x8000)
+
+
+class KeyWatcher(threading.Thread):
+    def __init__(self, on_map):
+        super().__init__(daemon=True)
+        self.on_map = on_map
+        self.chat_open = False
+        self.pressed = set()
+
+    def run(self):
+        while True:
+            time.sleep(0.03)
+            in_game = albion_window() is not None
+            for code in (VK_RETURN, VK_ESCAPE, VK_COMMA):
+                down = key_down(code)
+                if down and code not in self.pressed and in_game:
+                    self.handle(code)
+                if down:
+                    self.pressed.add(code)
+                else:
+                    self.pressed.discard(code)
+            if not in_game:
+                self.chat_open = False
+
+    def handle(self, code):
+        if code == VK_RETURN:
+            self.chat_open = not self.chat_open
+        elif code == VK_ESCAPE:
+            self.chat_open = False
+        elif not self.chat_open and not any(key_down(mod) for mod in (VK_CONTROL, VK_MENU, VK_SHIFT)):
+            self.on_map()
+
+
 def cursor_pos():
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
     return pt.x, pt.y
+
+
+GAME_WINDOWS = {}
+
+
+def is_game(hwnd):
+    if hwnd not in GAME_WINDOWS:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe = ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if handle:
+            buf = ctypes.create_unicode_buffer(520)
+            size = wintypes.DWORD(520)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                exe = Path(buf.value).name.lower()
+            kernel32.CloseHandle(handle)
+        GAME_WINDOWS[hwnd] = GAME_EXE in exe
+    return GAME_WINDOWS[hwnd]
 
 
 def albion_window():
@@ -334,7 +405,7 @@ def albion_window():
     length = user32.GetWindowTextLengthW(hwnd)
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
-    if WINDOW_TITLE.lower() not in buf.value.lower():
+    if not buf.value.lower().startswith(WINDOW_TITLE.lower()) or not is_game(hwnd):
         return None
     rect = wintypes.RECT()
     user32.GetClientRect(hwnd, ctypes.byref(rect))
@@ -351,6 +422,8 @@ def load_config():
             config["hotkeys"].update(saved.get("hotkeys", {}))
             if saved.get("language") in i18n.LANGUAGES:
                 config["language"] = saved["language"]
+            if isinstance(saved.get("online"), dict):
+                config["online"] = saved["online"]
         except (OSError, ValueError):
             pass
     return config
@@ -407,8 +480,10 @@ class Hotkeys(threading.Thread):
 
 
 class Scanner(threading.Thread):
-    def __init__(self, entries, on_found, on_lost, popup_rect):
+    def __init__(self, entries, on_found, on_lost, popup_rect, on_portal=None):
         super().__init__(daemon=True)
+        self.on_portal = on_portal
+        self.last_lines = []
         self.entries = entries
         self.keys = list(entries.keys())
         self.on_found = on_found
@@ -533,8 +608,10 @@ class Scanner(threading.Thread):
         return img
 
     def scan(self, x, y):
-        img = self.grab(x - CAPTURE_W // 2, y - CAPTURE_H // 2, CAPTURE_W, CAPTURE_H)
-        return self.match(self.read_text(img), (CAPTURE_W / 2, CAPTURE_H / 2))
+        height = CAPTURE_H + CAPTURE_BELOW
+        img = self.grab(x - CAPTURE_W // 2, y - CAPTURE_H, CAPTURE_W, height)
+        self.last_lines = self.read_text(img)
+        return self.match(self.last_lines, (CAPTURE_W / 2, CAPTURE_H))
 
     def run(self):
         while True:
@@ -558,6 +635,8 @@ class Scanner(threading.Thread):
                 print("Erro no OCR:", exc)
                 continue
             if found:
+                if self.on_portal:
+                    self.on_portal(found, self.last_lines)
                 self.shown_at = pos
                 self.on_found(found, pos)
 
@@ -836,6 +915,29 @@ class Panel:
         self.button(row, t("desktop_shortcut"), self.app.desktop_shortcut).pack(side="left", padx=(6, 0))
         self.button(options, t("feedback"), self.app.open_feedback).pack(fill="x", pady=(8, 0))
 
+        shared = self.card(t("card_online"))
+        account = tk.Frame(shared, bg=self.CARD)
+        account.pack(fill="x", pady=(0, 6))
+        self.account_label = tk.Label(account, bg=self.CARD, fg=self.FG, font=("Segoe UI", 10))
+        self.account_label.pack(side="left")
+        self.account_button = self.button(account, "", self.app.discord_account)
+        self.account_button.pack(side="right")
+        self.autosave = tk.BooleanVar(value=self.app.online.enabled)
+        tk.Checkbutton(shared, text=t("online_autosave"), variable=self.autosave,
+                       command=lambda: self.app.toggle_autosave(self.autosave.get()),
+                       bg=self.CARD, fg=self.FG, selectcolor=self.BG, activebackground=self.CARD,
+                       activeforeground=self.FG, font=("Segoe UI", 10)).pack(anchor="w")
+        self.group_label = tk.Label(shared, bg=self.CARD, fg=self.MUTED, font=("Segoe UI", 9),
+                                    wraplength=320, justify="left")
+        self.group_label.pack(anchor="w", pady=(4, 0))
+        row = tk.Frame(shared, bg=self.CARD)
+        row.pack(fill="x", pady=(6, 0))
+        self.button(row, t("online_create"), lambda: self.app.online_group(True)).pack(side="left")
+        self.button(row, t("online_join"), lambda: self.app.online_group(False)).pack(side="left", padx=(6, 0))
+        self.button(row, t("online_copy"), self.app.copy_group_code).pack(side="left", padx=(6, 0))
+        self.requests_button = self.button(shared, t("online_requests"), self.app.open_requests)
+        self.requests_button.pack(fill="x", pady=(8, 0))
+
         footer = tk.Frame(self.win, bg=self.BG)
         footer.pack(fill="x", pady=(12, 0))
         tk.Label(footer, text=t("panel_footer"),
@@ -903,6 +1005,20 @@ class Panel:
         set_bg(self.toggle, "#2f7d3a" if paused else "#3a4352")
         self.count.configure(text=t("avalon_count", n=self.app.avalon_count))
         self.autostart.set(autostart_enabled())
+        self.autosave.set(self.app.online.enabled)
+        shared = self.app.online
+        user = shared.user
+        self.account_label.configure(text=t("online_user", name=user) if user else t("online_logged_out"))
+        self.account_button.configure(text=t("online_logout") if user else t("online_login"))
+        group = shared.group
+        if not group:
+            text = t("online_no_group")
+        elif group.get("status") == "pending":
+            text = t("online_pending", name=group["name"])
+        else:
+            text = t("online_group", name=group["name"], code=group["code"])
+        self.group_label.configure(text=text)
+        self.requests_button.configure(state="normal" if shared.owner else "disabled")
 
     def hide(self):
         self.win.withdraw()
@@ -923,6 +1039,275 @@ class Panel:
         self.win.attributes("-topmost", True)
         self.win.after(300, lambda: self.win.attributes("-topmost", False))
         self.win.focus_force()
+
+
+class MapView:
+    BG = "#11141a"
+    W = 900
+    H = 600
+    MARGIN = 70
+
+    def __init__(self, root):
+        self.win = tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg="#3a3f4b", padx=1, pady=1)
+        inner = tk.Frame(self.win, bg=self.BG, padx=14, pady=10)
+        inner.pack(fill="both", expand=True)
+        top = tk.Frame(inner, bg=self.BG)
+        top.pack(fill="x")
+        self.title = tk.Label(top, bg=self.BG, fg="white", font=("Segoe UI", 13, "bold"))
+        self.title.pack(side="left")
+        self.subtitle = tk.Label(top, bg=self.BG, fg="#9aa3b2", font=("Segoe UI", 10))
+        self.subtitle.pack(side="left", padx=(10, 0))
+        close = tk.Label(top, text="✕", bg=self.BG, fg="#9aa3b2", font=("Segoe UI", 13), cursor="hand2")
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda event: self.hide())
+        self.canvas = tk.Canvas(inner, width=self.W, height=self.H, bg=self.BG, highlightthickness=0)
+        self.canvas.pack(pady=(8, 6))
+        bottom = tk.Frame(inner, bg=self.BG)
+        bottom.pack(fill="x")
+        for color, key in (("#5fd35f", "map_long"), ("#ffd24a", "map_medium"), ("#ff5a4a", "map_short")):
+            tk.Label(bottom, text="━", bg=self.BG, fg=color, font=("Segoe UI", 10, "bold")).pack(side="left")
+            tk.Label(bottom, text=t(key), bg=self.BG, fg="#9aa3b2", font=("Segoe UI", 9)).pack(side="left", padx=(2, 12))
+        tk.Label(bottom, text=t("map_hint"), bg=self.BG, fg="#6b7384", font=("Segoe UI", 9)).pack(side="right")
+        self.canvas.bind("<MouseWheel>", self.zoom)
+        self.canvas.bind("<Button-4>", lambda event: self.zoom(event, 120))
+        self.canvas.bind("<Button-5>", lambda event: self.zoom(event, -120))
+        self.canvas.bind("<ButtonPress-1>", self.drag_start)
+        self.canvas.bind("<B1-Motion>", self.drag_move)
+        for key in ("<Escape>", "<comma>"):
+            self.win.bind(key, lambda event: self.hide())
+        self.dragging = None
+        self.nodes = {}
+        self.edges = []
+
+    @property
+    def visible(self):
+        return self.win.winfo_ismapped()
+
+    def show(self, window):
+        left, top, width, height = window
+        self.win.update_idletasks()
+        w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        self.win.geometry(f"+{left + max(0, (width - w) // 2)}+{top + max(0, (height - h) // 2)}")
+        self.win.deiconify()
+        self.win.lift()
+
+    def hide(self):
+        self.win.withdraw()
+
+    def message(self, title, text):
+        self.title.configure(text=title)
+        self.subtitle.configure(text="")
+        self.canvas.delete("all")
+        self.canvas.create_text(self.W / 2, self.H / 2, text=text, fill="#9aa3b2", font=("Segoe UI", 12),
+                                width=self.W - 120)
+
+    def zoom(self, event, delta=None):
+        factor = 1.15 if (delta or event.delta) > 0 else 1 / 1.15
+        self.canvas.scale("all", event.x, event.y, factor, factor)
+
+    def drag_start(self, event):
+        self.dragging = (event.x, event.y)
+
+    def drag_move(self, event):
+        if self.dragging:
+            self.canvas.move("all", event.x - self.dragging[0], event.y - self.dragging[1])
+            self.dragging = (event.x, event.y)
+
+    def layout(self, names, pairs, here):
+        count = len(names)
+        index = {name: i for i, name in enumerate(names)}
+        pos = [[math.cos(2 * math.pi * i / count) * 200, math.sin(2 * math.pi * i / count) * 140] for i in range(count)]
+        if here in index:
+            pos[index[here]] = [0.0, 0.0]
+        k = 160.0
+        heat = 60.0
+        for _ in range(260):
+            move = [[0.0, 0.0] for _ in range(count)]
+            for i in range(count):
+                for j in range(i + 1, count):
+                    dx = pos[i][0] - pos[j][0]
+                    dy = pos[i][1] - pos[j][1]
+                    dist = max(math.hypot(dx, dy), 1.0)
+                    push = k * k / dist
+                    move[i][0] += dx / dist * push
+                    move[i][1] += dy / dist * push
+                    move[j][0] -= dx / dist * push
+                    move[j][1] -= dy / dist * push
+            for a, b in pairs:
+                i, j = index[a], index[b]
+                dx = pos[i][0] - pos[j][0]
+                dy = pos[i][1] - pos[j][1]
+                dist = max(math.hypot(dx, dy), 1.0)
+                pull = dist * dist / k
+                move[i][0] -= dx / dist * pull
+                move[i][1] -= dy / dist * pull
+                move[j][0] += dx / dist * pull
+                move[j][1] += dy / dist * pull
+            for i in range(count):
+                move[i][0] -= pos[i][0] * 0.02
+                move[i][1] -= pos[i][1] * 0.02
+                length = max(math.hypot(*move[i]), 1.0)
+                step = min(length, heat)
+                pos[i][0] += move[i][0] / length * step
+                pos[i][1] += move[i][1] / length * step
+            heat = max(heat * 0.98, 2.0)
+        xs = [p[0] for p in pos]
+        ys = [p[1] for p in pos]
+        span_x = max(max(xs) - min(xs), 1.0)
+        span_y = max(max(ys) - min(ys), 1.0)
+        scale_x = min((self.W - 2 * self.MARGIN - 60) / span_x, 3.0)
+        scale_y = min((self.H - 2 * self.MARGIN) / span_y, 3.0)
+        mid_x = (max(xs) + min(xs)) / 2
+        mid_y = (max(ys) + min(ys)) / 2
+        return {name: (self.W / 2 + (pos[i][0] - mid_x) * scale_x, self.H / 2 + (pos[i][1] - mid_y) * scale_y)
+                for name, i in index.items()}
+
+    def style(self, name, entries):
+        data = entries.get(normalize(name))
+        if not data:
+            return "#8b8f99", ""
+        if data["kind"] in ("avalon", "guide"):
+            tier = data.get("tier") or 0
+            return TIER_COLORS.get(tier, "#b48cff"), f"T{tier}" if tier else ""
+        if data["kind"] == "royal":
+            color = data["extra"][0] if data["extra"] else "cidade"
+            return ROYAL_COLORS.get(color, "#c9c9c9"), "Royal"
+        if data["kind"] == "portal":
+            return "#7ad3ff", "Portal"
+        tier = data.get("tier") or 0
+        return "#d04848", f"Black T{tier}" if tier > 1 else "Black"
+
+    def edge_color(self, minutes):
+        if minutes < 60:
+            return "#ff5a4a"
+        if minutes < 240:
+            return "#ffd24a"
+        return "#5fd35f"
+
+    def pill(self, start, end, text, color, tags, taken):
+        label = self.canvas.create_text(0, 0, text=text, fill=color, font=("Segoe UI", 8, "bold"), tags=tags)
+        x0, y0, x1, y1 = self.canvas.bbox(label)
+        box = self.canvas.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#1d2129", outline=color, tags=tags)
+        self.canvas.tag_lower(box, label)
+        bx0, by0, bx1, by1 = self.canvas.bbox(box)
+        best = None
+        length = max(math.hypot(end[0] - start[0], end[1] - start[1]), 1.0)
+        side = (-(end[1] - start[1]) / length, (end[0] - start[0]) / length)
+        spots = [(share, shift) for shift in (0, 16, -16, 30, -30) for share in (0.5, 0.4, 0.6, 0.3, 0.7)]
+        for share, shift in spots:
+            x = start[0] + (end[0] - start[0]) * share + side[0] * shift
+            y = start[1] + (end[1] - start[1]) * share + side[1] * shift
+            rect = (x + bx0, y + by0, x + bx1, y + by1)
+            hits = sum(1 for other in taken
+                       if rect[0] < other[2] and rect[2] > other[0] and rect[1] < other[3] and rect[3] > other[1])
+            if best is None or hits < best[0]:
+                best = (hits, x, y, rect)
+            if hits == 0:
+                break
+        _, x, y, rect = best
+        self.canvas.move(label, x, y)
+        self.canvas.move(box, x, y)
+        taken.append(rect)
+
+    def draw(self, group_name, edges, here, entries):
+        if not edges:
+            self.message(group_name, t("map_empty"))
+            return
+        self.title.configure(text=group_name)
+        self.subtitle.configure(text=t("map_count", n=len(edges)))
+        self.canvas.delete("all")
+        names = sorted({name for a, b, _ in edges for name in (a, b)})
+        if here:
+            here = next((name for name in names if normalize(name) == normalize(here)), here)
+        positions = self.layout(names, [(a, b) for a, b, _ in edges], here)
+        taken = []
+        self.nodes = {}
+        for name in names:
+            x, y = positions[name]
+            color, badge = self.style(name, entries)
+            mine = name == here
+            tag = f"node{len(self.nodes)}"
+            radius = 11 if mine else 8
+            if mine:
+                self.canvas.create_oval(x - 18, y - 18, x + 18, y + 18, outline="#ffe27a", width=2, tags=("node", tag))
+            self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius, fill=color, outline="#11141a",
+                                    width=2, tags=("node", tag))
+            texts = [self.canvas.create_text(x, y + 20, text=name, fill="#ffe27a" if mine else "white",
+                                             font=("Segoe UI", 10, "bold"), tags=("node", tag))]
+            detail = t("map_here") if mine else badge
+            if detail:
+                texts.append(self.canvas.create_text(x, y + 35, text=detail, fill="#ffe27a" if mine else color,
+                                                     font=("Segoe UI", 8), tags=("node", tag)))
+            x0, y0, x1, y1 = self.canvas.bbox(*texts)
+            back = self.canvas.create_rectangle(x0 - 4, y0 - 1, x1 + 4, y1 + 1, fill=self.BG, outline="",
+                                                tags=("node", tag))
+            self.canvas.tag_lower(back, texts[0])
+            taken.append((x0 - 4, y0 - 1, x1 + 4, y1 + 1))
+            taken.append((x - 18, y - 18, x + 18, y + 18))
+            self.canvas.tag_bind(tag, "<Enter>", lambda event, name=name: self.focus(name, entries))
+            self.canvas.tag_bind(tag, "<Leave>", lambda event: self.focus(None))
+            self.nodes[name] = tag
+        self.edges = []
+        for a, b, minutes in edges:
+            (x1, y1), (x2, y2) = positions[a], positions[b]
+            color = self.edge_color(minutes)
+            tag = f"edge{len(self.edges)}"
+            self.canvas.create_line(x1, y1, x2, y2, fill=color, width=3, tags=("edge", "line", tag))
+            text = f"{minutes // 60}h{minutes % 60:02d}" if minutes >= 60 else f"{minutes} min"
+            self.pill((x1, y1), (x2, y2), text, color, ("edge", tag), taken)
+            self.edges.append((a, b, tag))
+        self.canvas.tag_lower("line")
+
+    def info(self, name, entries):
+        self.canvas.delete("info")
+        data = entries.get(normalize(name))
+        theme = NORMAL_THEME
+        rows = Popup.info_rows(None, data, theme, False) if data else [(t("no_data"), theme["muted"], "")]
+        color, badge = self.style(name, entries)
+        x0, y0, x1, y1 = self.canvas.bbox(self.nodes[name])
+        left = x1 + 14
+        top = y0
+        items = [self.canvas.create_text(left + 12, top + 10, text=name, anchor="nw", fill="white",
+                                         font=("Segoe UI", 11, "bold"), tags="info")]
+        line = top + 32
+        if badge:
+            items.append(self.canvas.create_text(left + 12, line, text=badge, anchor="nw", fill=color,
+                                                 font=("Segoe UI", 9, "bold"), tags="info"))
+            line += 20
+        for label, fill, value in rows:
+            items.append(self.canvas.create_text(left + 12, line, text=label, anchor="nw", fill=fill,
+                                                 font=("Segoe UI", 9), width=230, tags="info"))
+            if value:
+                items.append(self.canvas.create_text(left + 250, line, text=value, anchor="ne", fill="white",
+                                                     font=("Segoe UI", 9, "bold"), tags="info"))
+            line = self.canvas.bbox(items[-1])[3] + 4
+        bx0, by0, bx1, by1 = self.canvas.bbox("info")
+        box = self.canvas.create_rectangle(left, top, max(bx1, left + 250) + 12, by1 + 10, fill="#1d2129",
+                                           outline=color, width=2, tags="info")
+        self.canvas.tag_lower(box, items[0])
+        bx0, by0, bx1, by1 = self.canvas.bbox("info")
+        dx = 0 if bx1 <= self.W - 6 else x0 - 14 - bx1
+        dy = min(0, self.H - 6 - by1) + max(0, 6 - by0)
+        self.canvas.move("info", dx, dy)
+        self.canvas.tag_raise("info")
+
+    def focus(self, name, entries=None):
+        if name is None:
+            self.canvas.delete("info")
+        elif entries is not None:
+            self.info(name, entries)
+        state = "normal"
+        for a, b, tag in self.edges:
+            linked = name is None or name in (a, b)
+            self.canvas.itemconfigure(tag, state=state if linked else "hidden")
+        neighbors = {a for a, b, _ in self.edges if b == name} | {b for a, b, _ in self.edges if a == name}
+        for other, tag in self.nodes.items():
+            shown = name is None or other == name or other in neighbors
+            self.canvas.itemconfigure(tag, state=state if shown else "hidden")
 
 
 class App:
@@ -946,11 +1331,14 @@ class App:
             lambda data, pos: self.root.after(0, self.popup.show, data, pos),
             lambda: self.root.after(0, self.popup.hide),
             lambda: self.popup.rect,
+            self.on_portal,
         )
         self.busy = threading.Lock()
         self.tray = None
         self.config = load_config()
         self.popup.config = self.config
+        self.online = online.Online(self.config, save_config)
+        self.map_view = None
         self.hotkeys = None
         self.panel = None
         self.show_requested = threading.Event()
@@ -977,6 +1365,179 @@ class App:
             self.notify(t("zone_not_found"))
             return img, None
         return img, name
+
+    def on_portal(self, found, lines):
+        if not self.online.enabled or found.get("kind") in ("ambiguous", "unknown"):
+            return
+        texts = [text for text, _ in lines]
+        window = albion_window()
+        if not window or not online.is_portal(texts):
+            return
+        img = self.scanner.grab(*window)
+        threading.Thread(target=self.save_connection, args=(img, found["name"], texts), daemon=True).start()
+
+    def save_connection(self, img, destination, texts):
+        bar = self.scanner.read_text(self.scanner.zone_bar(img))
+        origin = self.scanner.current_zone(bar) or bar_name(bar)
+        if not origin or not self.online.should_save(origin, destination):
+            return
+        minutes = online.read_minutes(texts)
+        if not minutes:
+            self.notify(t("online_no_timer", name=destination))
+            return
+        try:
+            self.online.save_connection(origin, destination, minutes)
+        except online.LoginNeeded:
+            self.online.set_enabled(False)
+            self.notify(t("online_login_first"))
+            self.root.after(0, self.refresh_panel)
+            return
+        except online.OnlineError as exc:
+            self.online.forget(origin, destination)
+            self.notify(t("online_error", error=exc))
+            return
+        self.notify(t("online_saved", origin=origin, destination=destination))
+
+    def toggle_map(self):
+        if self.map_view is None:
+            self.map_view = MapView(self.root)
+        if self.map_view.visible:
+            self.map_view.hide()
+            return
+        window = albion_window()
+        group = self.online.group
+        if not window:
+            return
+        if not group or not self.online.approved:
+            self.notify(t("online_no_group") if not group else t("online_pending", name=group["name"]))
+            return
+        self.map_view.message(group["name"], t("map_loading"))
+        self.map_view.show(window)
+
+        def work():
+            img = self.scanner.grab(*window)
+            bar = self.scanner.read_text(self.scanner.zone_bar(img))
+            here = self.scanner.current_zone(bar) or bar_name(bar)
+            try:
+                edges = self.online.connections()
+            except online.LoginNeeded:
+                self.root.after(0, self.map_view.message, group["name"], t("online_login_first"))
+                return
+            except online.OnlineError as exc:
+                self.root.after(0, self.map_view.message, group["name"], t("online_error", error=exc))
+                return
+            self.root.after(0, self.map_view.draw, group["name"], edges, here, self.scanner.entries)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def online_task(self, work, done=None):
+        def run():
+            try:
+                result = work()
+            except online.LoginNeeded:
+                self.notify(t("online_login_first"))
+            except online.OnlineError as exc:
+                self.notify(t("online_error", error=exc))
+            else:
+                if done:
+                    done(result)
+            self.root.after(0, self.refresh_panel)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def discord_account(self):
+        if self.online.user:
+            self.online.logout()
+            self.refresh_panel()
+            return
+        self.notify(t("online_browser"))
+        self.online_task(lambda: self.online.discord_login(t("online_done_title"), t("online_done_text")),
+                         lambda name: self.notify(t("online_user", name=name)))
+
+    def check_group(self):
+        if self.online.user and self.online.group and not self.online.approved:
+            self.online_task(self.online.check_status)
+
+    def open_requests(self):
+        if not self.online.owner:
+            return
+        win = tk.Toplevel(self.root)
+        win.title(t("online_requests"))
+        win.configure(bg=Panel.BG, padx=16, pady=14)
+        win.resizable(False, False)
+        win.transient(self.panel.win)
+        body = tk.Frame(win, bg=Panel.BG)
+        body.pack(fill="both")
+
+        def show(rows):
+            for child in body.winfo_children():
+                child.destroy()
+            if not rows:
+                tk.Label(body, text=t("online_no_requests"), bg=Panel.BG, fg=Panel.MUTED,
+                         font=("Segoe UI", 10)).pack(anchor="w")
+            for row in rows:
+                line = tk.Frame(body, bg=Panel.CARD, padx=10, pady=6)
+                line.pack(fill="x", pady=2)
+                tk.Label(line, text=row["discord_name"], bg=Panel.CARD, fg=Panel.FG,
+                         font=("Segoe UI", 10, "bold"), width=22, anchor="w").pack(side="left")
+                for text, accept, danger in ((t("online_reject"), False, True), (t("online_accept"), True, False)):
+                    self.panel.button(line, text, lambda row=row, accept=accept: answer(row, accept),
+                                      danger=danger).pack(side="right", padx=(6, 0))
+
+        def load():
+            self.online_task(self.online.requests, lambda rows: self.root.after(0, show, rows))
+
+        def answer(row, accept):
+            name = row["discord_name"]
+            message = t("online_accepted" if accept else "online_rejected", name=name)
+            self.online_task(lambda: self.online.answer(row["user_id"], accept),
+                             lambda _: (self.notify(message), self.root.after(0, load)))
+
+        tk.Label(body, text=t("map_loading"), bg=Panel.BG, fg=Panel.MUTED, font=("Segoe UI", 10)).pack()
+        bottom = tk.Frame(win, bg=Panel.BG)
+        bottom.pack(fill="x", pady=(10, 0))
+        self.panel.button(bottom, t("online_reload"), load).pack(side="right")
+        load()
+
+    def toggle_autosave(self, wanted):
+        if wanted and not self.online.user:
+            self.notify(t("online_login_first"))
+            wanted = False
+        elif wanted and not self.online.approved:
+            self.notify(t("online_need_group"))
+            wanted = False
+        self.online.set_enabled(wanted)
+        self.refresh_panel()
+
+    def online_group(self, create):
+        value = simpledialog.askstring(APP_NAME, t("online_name_prompt" if create else "online_code_prompt"),
+                                       parent=self.panel.win)
+        if not value or not value.strip():
+            return
+
+        if not self.online.user:
+            self.notify(t("online_login_first"))
+            return
+        value = value.strip()
+
+        def done(group):
+            if create:
+                self.notify(t("online_created", name=group["name"], code=group["code"]))
+            elif group["status"] == "pending":
+                self.notify(t("online_sent", name=group["name"]))
+            else:
+                self.notify(t("online_joined", name=group["name"]))
+
+        self.online_task(lambda: self.online.create_group(value) if create else self.online.join_group(value), done)
+
+    def copy_group_code(self):
+        group = self.online.group
+        if not group:
+            self.notify(t("online_no_group"))
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(group["code"])
+        self.notify(t("online_code_copied", code=group["code"]))
 
     def toggle_favorite(self):
         if not self.busy.acquire(blocking=False):
@@ -1258,6 +1819,7 @@ class App:
         if self.panel is None or not self.panel.win.winfo_exists():
             self.panel = Panel(self)
         self.panel.show()
+        self.check_group()
 
     def refresh_panel(self):
         if self.panel is not None and self.panel.win.winfo_exists():
@@ -1266,6 +1828,7 @@ class App:
     def run(self, show_panel=True):
         self.scanner.start()
         self.start_hotkeys()
+        KeyWatcher(lambda: self.root.after(0, self.toggle_map)).start()
         self.build_tray()
         threading.Thread(target=wait_show_requests, args=(self.show_requested.set,), daemon=True).start()
         self.panel = Panel(self)
